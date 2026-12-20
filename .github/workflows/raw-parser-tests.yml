@@ -1,0 +1,31 @@
+name: WinUsersAudit 2.x RAW prototype tests
+
+on:
+  push:
+    branches: [v2-raw]
+    paths:
+      - "WUA_Merge/raw_parser.py"
+      - "tests/test_raw_parser.py"
+      - ".github/workflows/raw-parser-tests.yml"
+  pull_request:
+    branches: [v2-raw]
+    paths:
+      - "WUA_Merge/raw_parser.py"
+      - "tests/test_raw_parser.py"
+      - ".github/workflows/raw-parser-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  raw-parser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Syntax check
+        run: python -m py_compile WUA_Merge/raw_parser.py tests/test_raw_parser.py
+      - name: Synthetic RAW protocol tests
+        run: python -m unittest discover -s tests -p 'test_raw_parser.py' -v
