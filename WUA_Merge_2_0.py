@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# WUA_Merge 2.0.0 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
+# WUA_Merge 2.1.0 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
 # Требуется Python 3.9+ и openpyxl; на обследуемых АРМ Python не нужен.
 # Совместимость с WinUsersAudit 1.x НЕ реализована.
 from __future__ import annotations
@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
 UNKNOWN = "Не определено"
@@ -23,7 +23,7 @@ SPECS = {
     "software": ["hostname", "Название ПО", "Версия", "Издатель", "Дата установки", "Путь установки", "Размер, КБ", "Область установки", "Пользователь", "Разрядность", "Системный компонент", "Тип выпуска"],
     "user": ["hostname", "Версия ОС", "Пользователь", "Полное имя", "Описание", "Локальная УЗ?", "SID", "Членство в локальных группах", "Пароль требуется?", "Возраст пароля", "Пароль можно изменить?", "Срок действия пароля истекает?", "Пароль просрочен?", "УЗ отключена?", "УЗ заблокирована?", "Последний вход", "Окончание действия УЗ", "Число неудачных входов", "Максимальный срок действия пароля", "Минимальная длина пароля", "Минимальный срок действия пароля", "Требования сложности пароля", "Требования неповторяемости паролей", "Порог блокировки после ошибочных входов", "Время блокировки", "Время сброса счётчика ошибочных входов"],
 }
-DIAG_COLUMNS = ["hostname", "Версия ОС", "Принадлежность к домену или рабочей группе", "Роль компьютера", "Многоногость", "Интернет (ping)", "Интернет (http)", "Производитель", "Модель", "Оперативная память", "NTP", "Автоматическая защита сеанса", "Ошибки прав доступа"]
+DIAG_COLUMNS = ["hostname", "Версия ОС", "Принадлежность к домену или рабочей группе", "Роль компьютера", "Многоногость", "Интернет (ping)", "Интернет (http)", "Производитель", "Модель", "Оперативная память", "Модель процессора", "Количество физических ядер", "Количество логических процессоров", "Общий объём дисков, ГБ", "Свободно на дисках, ГБ", "NTP", "Автоматическая защита сеанса", "Ошибки прав доступа"]
 SHEET_SECTIONS = {"user": {"USERS", "USER_GROUPS", "ADSI_USERS", "SECURITY_POLICY"}, "int": {"NETWORK_ADAPTERS", "NETWORK_CONFIG"}, "route": {"ROUTES", "NETWORK_ADAPTERS"}, "netstat": {"NETSTAT", "PROCESSES"}, "software": {"SOFTWARE"}}
 HEX4 = re.compile(r"[0-9A-Fa-f]{4}$")
 
@@ -459,6 +459,88 @@ def errors_for(report, sheet):
     return "Нет"
 
 
+def hardware_details(report):
+    """Use unknown for missing legacy 2.0 data, never silently assume zero."""
+    processors = objs(report, "PROCESSOR")
+    if processors:
+        names = list(dict.fromkeys(str(p["Name"]).strip() for p in processors if p.get("Name")))
+        model = ", ".join(names) if names else UNKNOWN
+        def core_total(key):
+            try:
+                values = [int(p[key]) for p in processors]
+                return sum(values) if all(x > 0 for x in values) else UNKNOWN
+            except (KeyError, ValueError, TypeError):
+                return UNKNOWN
+        cores = core_total("NumberOfCores")
+        logical = core_total("NumberOfLogicalProcessors")
+    else:
+        model = cores = logical = UNKNOWN
+
+    disks = [d for d in objs(report, "DISKS") if str(d.get("DriveType")) == "3"]
+    def disk_total(property_name):
+        if not disks:
+            return UNKNOWN
+        try:
+            numbers = [int(d[property_name]) for d in disks]
+            if any(n < 0 for n in numbers):
+                return UNKNOWN
+            return round(sum(numbers) / 1073741824)
+        except (KeyError, ValueError, TypeError):
+            return UNKNOWN
+    return model, cores, logical, disk_total("Size"), disk_total("FreeSpace")
+
+
+def ping_status(report):
+    commands = [c for s in report["sections"].get("PING", []) for c in s["commands"]]
+    def target(c):
+        parts = c["line"].strip().split()
+        return parts[-1] if parts else ""
+    def valid_reply(c):
+        ip = target(c)
+        return (bool(re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", ip))
+                and c["exit_code"] == "0" and bool(re.search(
+                r"(?:Reply from|Ответ от)\s+" + re.escape(ip) + r"\s*:\s*[^\r\n]*\bTTL\s*=\s*\d+",
+                c["text"], re.I)))
+    if any(valid_reply(c) for c in commands):
+        return "Есть"
+    def known_negative(c):
+        text = c.get("text", "")
+        return (bool(text) and c.get("status") in ("OK_DATA", "OK_EMPTY", "ERROR")
+                and bool(re.search(r"(?:100%\s*(?:loss|потер)|"
+                                   r"(?:Destination|Заданный)\s+(?:host|узел|network|сеть)\s+(?:unreachable|недоступ)|"
+                                   r"(?:Request timed out|Превышен интервал ожидания)|"
+                                   r"(?:could not find host|Не удается обнаружить узел)|"
+                                   r"(?:Reply from|Ответ от)\s+[^\r\n]*?(?:unreachable|недоступ))",
+                                   text, re.I)))
+    # Only the standard five distinct targets make a complete negative result.
+    if len(commands) == 5 and len({target(c) for c in commands}) == 5 and all(known_negative(c) for c in commands):
+        return "Нет"
+    # For 2.0 command records with exit=0 but no valid TTL, all five completed
+    # commands are still negative results if no exception/timeout was recorded.
+    if len(commands) == 5 and len({target(c) for c in commands}) == 5 and all(c.get("status") in ("OK_DATA", "OK_EMPTY") for c in commands):
+        return "Нет"
+    return UNKNOWN
+
+
+def internet_rows(report):
+    """Join captured ping/tracert outputs by address; never run network commands."""
+    addresses = {}
+    for kind, field in (("PING", "ping"), ("TRACERT", "tracert")):
+        for section in report["sections"].get(kind, []):
+            for command in section["commands"]:
+                tokens = command.get("line", "").split()
+                if not tokens:
+                    continue
+                address = tokens[-1]
+                try:
+                    ipaddress.IPv4Address(address)
+                except ValueError:
+                    continue
+                addresses.setdefault(address, {})[field] = command.get("text") or UNKNOWN
+    return [[report["hostname"], address, result.get("ping", UNKNOWN), result.get("tracert", UNKNOWN)]
+            for address, result in addresses.items()]
+
+
 def make_diag(report,tables,os_name,sysinfo):
     host = report["hostname"]
     domain = val(sysinfo,"Domain",UNKNOWN)
@@ -480,53 +562,50 @@ def make_diag(report,tables,os_name,sysinfo):
                 networks.add(str(ipaddress.IPv4Network((ip,mask),strict=False)))
             except ValueError: uncertain=True
     multihomed = "Да" if len(networks)>=2 else UNKNOWN if uncertain else "Нет"
-    ping = []
-    for sec in report["sections"].get("PING",[]): ping.extend(sec["commands"])
-    def ping_valid(cmd):
-        target = cmd["line"].strip().split()[-1]
-        if not re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}",target): return False
-        text = cmd["text"]
-        return (cmd["exit_code"] == "0" and bool(re.search(
-            r"(?:Reply from|Ответ от)\s+"+re.escape(target)+r"\s*:\s*[^\r\n]*\bTTL\s*=\s*\d+",text,re.I)))
-    ping_ok = any(ping_valid(cmd) for cmd in ping)
-    ping_result = "Есть" if ping_ok else "Нет" if len(ping)==5 and all(c["status"] in ("OK_DATA","OK_EMPTY") for c in ping) else UNKNOWN
+    ping_result = ping_status(report)
     http = objs(report,"HTTP")
     http_result = "Есть" if any(str(x.get("Status", "")).isdigit() and 100<=int(x["Status"])<=599 for x in http) else "Нет" if len(http)==5 and not report["sections"].get("HTTP", [{}])[0].get("errors") else UNKNOWN
     memory = UNKNOWN
     try: memory = f"{int(sysinfo.get('TotalPhysicalMemory'))/1073741824:.2f}".rstrip("0").rstrip(".")+" ГБ"
     except (ValueError,TypeError): pass
     ntp = UNKNOWN
-    serv = [x for x in objs(report,"NTP") if str(x.get("Name", "")).casefold()=="w32time"]
+    ntp_entries = objs(report, "NTP")
+    serv = [x for x in ntp_entries if str(x.get("Name", "")).casefold() == "w32time"]
     if serv:
         state = str(serv[0].get("State", "")).casefold()
         mode = str(serv[0].get("StartMode", "")).casefold()
-        if mode == "disabled": ntp = "Служба отключена"
-        elif state != "running": ntp = "Синхронизация отсутствует"
-        else:
-            # Having a running service alone does not establish synchronization.
-            ntp_commands = [c for s in report["sections"].get("NTP",[]) for c in s["commands"]]
+        if mode == "disabled":
+            ntp = "Служба отключена"
+        elif state in ("stopped", "paused", "stop pending"):
+            ntp = "Синхронизация отсутствует"
+        elif state == "running":
+            ntp_commands = [c for sec in report["sections"].get("NTP", []) for c in sec["commands"]]
             source = next((c for c in ntp_commands if "/source" in c["line"].lower()), None)
             if source and source["status"] == "OK_DATA" and source["text"].strip():
-                response = source["text"].strip().lower()
-                if response in {"local cmos clock", "free-running system clock", "локальные часы cmos"}:
+                response = source["text"].strip().casefold()
+                if any(marker in response for marker in (
+                        "local cmos clock", "free-running system clock", "локальные часы cmos")):
                     ntp = "Синхронизация отсутствует"
-                elif any(x in response for x in ("error", "ошибка", "not running", "не запущена")):
+                elif any(marker in response for marker in (
+                        "error", "ошибка", "not running", "не запущена", "unspecified error", "0x800")):
                     ntp = UNKNOWN
                 else:
                     ntp = "Синхронизация работает"
             elif source and source["status"] == "UNSUPPORTED":
-                # XP has no /query subcommand; report availability and configuration
-                # instead of claiming actual synchronization.
-                entries = objs(report, "NTP")
-                effective_type = next((str(x["Type"]).lower() for x in entries
-                                       if x.get("Type") is not None and "Policies" in str(x.get("KeyPath", ""))), None)
-                if effective_type is None:
-                    effective_type = next((str(x["Type"]).lower() for x in entries if x.get("Type") is not None), None)
-                enabled = next((x.get("Enabled") for x in entries if x.get("Enabled") is not None), None)
-                if effective_type in ("ntp", "allSync".lower()) and str(enabled) == "1":
-                    ntp = "Настроена (факт синхронизации не проверен)"
-                elif effective_type in ("nosync",):
+                # Legacy XP/2003: w32tm /query is not a valid command.
+                # Report configuration, never actual synchronization.
+                def effective(key):
+                    policy = next((x[key] for x in ntp_entries if x.get(key) is not None
+                                   and "policies" in str(x.get("KeyPath", "")).casefold()), None)
+                    if policy is not None:
+                        return policy
+                    return next((x[key] for x in ntp_entries if x.get(key) is not None), None)
+                kind = str(effective("Type") or "").casefold()
+                enabled = effective("Enabled")
+                if kind == "nosync":
                     ntp = "Синхронизация отключена"
+                elif kind in ("ntp", "allsync", "nt5ds") and str(enabled) == "1":
+                    ntp = "Настроена (факт синхронизации не проверен)"
                 else:
                     ntp = UNKNOWN
     session = UNKNOWN
@@ -562,7 +641,8 @@ def make_diag(report,tables,os_name,sysinfo):
                     session = "Не настроена"
             except (TypeError,ValueError):
                 pass
-    diag = [host,os_name,membership,role,multihomed,ping_result,http_result,val(sysinfo,"Manufacturer",UNKNOWN),val(sysinfo,"Model",UNKNOWN),memory,ntp,session,errors_for(report,None)]
+    hardware = hardware_details(report)
+    diag = [host,os_name,membership,role,multihomed,ping_result,http_result,val(sysinfo,"Manufacturer",UNKNOWN),val(sysinfo,"Model",UNKNOWN),memory,*hardware,ntp,session,errors_for(report,None)]
     return diag
 
 
@@ -591,6 +671,9 @@ def main():
     sheets={}
     for kind,cols in SPECS.items(): sheets[kind]=new_sheet(wb,kind,["Папка",*cols,"Ошибки прав доступа"])
     sheets["diag"]=new_sheet(wb,"diag",["Папка",*DIAG_COLUMNS])
+    sheets["Internet"]=new_sheet(wb,"Internet",["Папка", "hostname", "Адрес проверки", "Ping", "Tracert"])
+    for letter in ("D", "E"):
+        sheets["Internet"].column_dimensions[letter].width = 65
     stats=Counter()
     messages=[]
     hosts=set()
@@ -622,7 +705,13 @@ def main():
                 for row in rows:
                     sheets[kind].append([safe(rel),*(safe(v) for v in row),safe(access)])
                     stats[kind]+=1
-            sheets["diag"].append([safe(rel),*(safe(v) for v in make_diag(report,tables,os_name,sysinfo))])
+            for internet_row in internet_rows(report):
+                sheets["Internet"].append([safe(rel), *(safe(v) for v in internet_row)])
+                row_number = sheets["Internet"].max_row
+                for column in (4, 5):
+                    sheets["Internet"].cell(row=row_number, column=column).alignment = Alignment(wrap_text=True, vertical="top")
+                stats["Internet"] += 1
+            sheets["diag"].append([safe(rel),*(v if isinstance(v, (int, float)) else safe(v) for v in make_diag(report,tables,os_name,sysinfo))])
             stats["diag"]+=1
             stats["ok"]+=1
             warn_count=sum(1 for series in report["sections"].values() for sec in series for ev in sec["events"] if ev["severity"]=="WARN")
@@ -637,7 +726,7 @@ def main():
             messages.append(("Ошибка",path.name,"",f"{type(exc).__name__}: {exc}"))
     summary=wb.create_sheet("summary")
     for row in (["Сводка WUA_Merge"],["Дата и время формирования",datetime.now().strftime("%Y-%m-%d %H:%M:%S")],["Найдено ZIP",len(paths)],["Успешно обработано ZIP",stats["ok"]],["Архивов с ошибками",stats["fail"]],["Пропущено ZIP без RAW",stats["skip"]],["Уникальных компьютеров",len(hosts)],[],["Лист","Собрано строк","Создано листов"]): summary.append(row)
-    for kind in (*SPECS,"diag"): summary.append([kind,stats[kind],1])
+    for kind in (*SPECS,"diag","Internet"): summary.append([kind,stats[kind],1])
     summary.append([])
     summary.append(["Статус","ZIP","Раздел RAW","Сообщение"])
     for row in messages: summary.append(list(row))
