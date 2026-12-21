@@ -150,5 +150,59 @@ class CollectorXpProcessorQueryRegressionTests(unittest.TestCase):
         self.assertNotIn('SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, Architecture FROM Win32_Processor', collector)
 
 
+
+class ClassicAuditPolicyTests(unittest.TestCase):
+    def make_report(self, inf):
+        return sample({'SECURITY_POLICY': [section(objects=[obj(INF=inf)])]})
+
+    def test_all_four_audit_values_from_secedit(self):
+        inf = ('[System Access]\r\nPasswordComplexity = 1\r\n'
+               '[Event Audit]\r\n'
+               'AuditLogonEvents = 3\r\n'
+               'AuditPolicyChange = 1\r\n'
+               'AuditAccountLogon = 2\r\n'
+               'AuditAccountManage = 0\r\n')
+        report = self.make_report(inf)
+        parsed = mod.get_inf(report)
+        self.assertEqual(mod.audit_policy(parsed),
+                         ['Успех и отказ', 'Успех', 'Отказ', 'Отключён'])
+        tables, os_name, sysinfo = mod.build_tables(report)
+        diag = mod.make_diag(report, tables, os_name, sysinfo)
+        self.assertEqual(diag[-5:-1],
+                         ['Успех и отказ', 'Успех', 'Отказ', 'Отключён'])
+        self.assertEqual(diag[-1], mod.UNKNOWN)
+        self.assertEqual(len(diag), len(mod.DIAG_COLUMNS))
+
+    def test_audit_success_modes_include_one_and_three(self):
+        for code in ('1', '3'):
+            results = mod.audit_policy({('event audit', 'AuditLogonEvents'): code})
+            self.assertEqual(results[0], mod.AUDIT_POLICY_MODES[code])
+
+    def test_missing_or_invalid_audit_value_is_unknown(self):
+        self.assertEqual(mod.audit_policy({}), [mod.UNKNOWN] * 4)
+        inf = {('event audit', 'AuditLogonEvents'): '9',
+               ('event audit', 'AuditPolicyChange'): 'not a number',
+               ('event audit', 'AuditAccountLogon'): ' 1 '}
+        self.assertEqual(mod.audit_policy(inf),
+                         [mod.UNKNOWN, mod.UNKNOWN, 'Успех', mod.UNKNOWN])
+
+    def test_case_insensitive_inf_fields_and_unrelated_sections(self):
+        inf = {('EVENT AUDIT', 'auditlogonevents'): '1',
+               ('system access', 'AuditPolicyChange'): '3'}
+        self.assertEqual(mod.audit_policy(inf),
+                         ['Успех', mod.UNKNOWN, mod.UNKNOWN, mod.UNKNOWN])
+
+    def test_diag_audit_columns_preserve_access_errors_last(self):
+        self.assertEqual(mod.DIAG_COLUMNS[-5:],
+                         ['Аудит входа в систему', 'Аудит изменения политики',
+                          'Аудит событий входа в систему',
+                          'Аудит управления учетными записями',
+                          'Ошибки прав доступа'])
+        r = self.make_report('[Event Audit]\r\nAuditLogonEvents = 1\r\n')
+        tables, os_name, sysinfo = mod.build_tables(r)
+        self.assertEqual(mod.make_diag(r, tables, os_name, sysinfo)[-5:-1],
+                         ['Успех', mod.UNKNOWN, mod.UNKNOWN, mod.UNKNOWN])
+
+
 if __name__ == '__main__':
     unittest.main()

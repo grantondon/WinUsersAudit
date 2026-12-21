@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# WUA_Merge 2.1.3 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
+# WUA_Merge 2.1.4 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
 # Требуется Python 3.9+ и openpyxl; на обследуемых АРМ Python не нужен.
 # Совместимость с WinUsersAudit 1.x НЕ реализована.
 from __future__ import annotations
@@ -23,7 +23,7 @@ SPECS = {
     "software": ["hostname", "Название ПО", "Версия", "Издатель", "Дата установки", "Путь установки", "Размер, КБ", "Область установки", "Пользователь", "Разрядность", "Системный компонент", "Тип выпуска"],
     "user": ["hostname", "Версия ОС", "Пользователь", "Полное имя", "Описание", "Локальная УЗ?", "SID", "Членство в локальных группах", "Пароль требуется?", "Возраст пароля", "Пароль можно изменить?", "Срок действия пароля истекает?", "Пароль просрочен?", "УЗ отключена?", "УЗ заблокирована?", "Последний вход", "Окончание действия УЗ", "Число неудачных входов", "Максимальный срок действия пароля", "Минимальная длина пароля", "Минимальный срок действия пароля", "Требования сложности пароля", "Требования неповторяемости паролей", "Порог блокировки после ошибочных входов", "Время блокировки", "Время сброса счётчика ошибочных входов"],
 }
-DIAG_COLUMNS = ["hostname", "Версия ОС", "Принадлежность к домену или рабочей группе", "Роль компьютера", "Многоногость", "Интернет (ping)", "Интернет (http)", "Производитель", "Модель", "Оперативная память", "Модель процессора", "Количество физических ядер", "Количество логических процессоров", "Общий объём дисков, ГБ", "Свободно на дисках, ГБ", "NTP", "Автоматическая защита сеанса", "Ошибки прав доступа"]
+DIAG_COLUMNS = ["hostname", "Версия ОС", "Принадлежность к домену или рабочей группе", "Роль компьютера", "Многоногость", "Интернет (ping)", "Интернет (http)", "Производитель", "Модель", "Оперативная память", "Модель процессора", "Количество физических ядер", "Количество логических процессоров", "Общий объём дисков, ГБ", "Свободно на дисках, ГБ", "NTP", "Автоматическая защита сеанса", "Аудит входа в систему", "Аудит изменения политики", "Аудит событий входа в систему", "Аудит управления учетными записями", "Ошибки прав доступа"]
 SHEET_SECTIONS = {"user": {"USERS", "USER_GROUPS", "ADSI_USERS", "SECURITY_POLICY"}, "int": {"NETWORK_ADAPTERS", "NETWORK_CONFIG"}, "route": {"ROUTES", "NETWORK_ADAPTERS"}, "netstat": {"NETSTAT", "PROCESSES"}, "software": {"SOFTWARE"}}
 HEX4 = re.compile(r"[0-9A-Fa-f]{4}$")
 
@@ -286,6 +286,33 @@ def get_inf(report):
             return result
     return {}
 
+
+# Classic local audit policy ([Event Audit] of the exported secedit INF).
+# A 1 or 3 includes auditing successful events; the Excel stores the actual
+# configured mode instead of converting it to a compliance verdict.
+AUDIT_POLICY_FIELDS = (
+    "AuditLogonEvents",   # Аудит входа в систему (Logon Events)
+    "AuditPolicyChange",  # Аудит изменения политики
+    "AuditAccountLogon",  # Аудит событий входа в систему (Account Logon)
+    "AuditAccountManage", # Аудит управления учетными записями
+)
+AUDIT_POLICY_MODES = {
+    "0": "Отключён",
+    "1": "Успех",
+    "2": "Отказ",
+    "3": "Успех и отказ",
+}
+
+
+def audit_policy(inf):
+    """Return all four classic audit settings, retaining UNKNOWN if unavailable."""
+    event_audit = {
+        str(key).strip().casefold(): str(value).strip()
+        for (section, key), value in inf.items()
+        if str(section).strip().casefold() == "event audit" and value is not None
+    }
+    return [AUDIT_POLICY_MODES.get(event_audit.get(field.casefold()), UNKNOWN)
+            for field in AUDIT_POLICY_FIELDS]
 
 def password_policy(inf):
     keys = ["MaximumPasswordAge", "MinimumPasswordLength", "MinimumPasswordAge", "PasswordComplexity", "PasswordHistorySize", "LockoutBadCount", "LockoutDuration", "ResetLockoutCount"]
@@ -678,7 +705,7 @@ def make_diag(report,tables,os_name,sysinfo):
             except (TypeError,ValueError):
                 pass
     hardware = hardware_details(report)
-    diag = [host,os_name,membership,role,multihomed,ping_result,http_result,val(sysinfo,"Manufacturer",UNKNOWN),val(sysinfo,"Model",UNKNOWN),memory,*hardware,ntp,session,errors_for(report,None)]
+    diag = [host,os_name,membership,role,multihomed,ping_result,http_result,val(sysinfo,"Manufacturer",UNKNOWN),val(sysinfo,"Model",UNKNOWN),memory,*hardware,ntp,session,*audit_policy(get_inf(report)),errors_for(report,None)]
     return diag
 
 
