@@ -141,5 +141,14 @@ class InternetTests(unittest.TestCase):
 
 
 
+
+
+class CollectorXpProcessorQueryRegressionTests(unittest.TestCase):
+    def test_select_all_processor_fields_for_xp_wmi(self):
+        collector = (Path(__file__).resolve().parents[1] / "WinUsersAudit_2_0.vbs").read_text(encoding="utf-16")
+        self.assertIn('WmiQuery "SELECT * FROM Win32_Processor"', collector)
+        self.assertNotIn('SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, Architecture FROM Win32_Processor', collector)
+
+
 if __name__ == '__main__':
     unittest.main()

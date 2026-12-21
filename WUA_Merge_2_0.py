@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# WUA_Merge 2.0.0 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
+# WUA_Merge 2.1.3 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
 # Требуется Python 3.9+ и openpyxl; на обследуемых АРМ Python не нужен.
 # Совместимость с WinUsersAudit 1.x НЕ реализована.
 from __future__ import annotations
