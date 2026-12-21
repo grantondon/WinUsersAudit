@@ -1,10 +1,14 @@
-.local-validation/
+# Generated host data — never commit reports or raw logs
+*_raw.log
 *_user.csv
 *_int.csv
 *_route.csv
 *_netstat.csv
 *_software.csv
 *_diag.log
-/*.zip
+*.xlsx
+*.zip
 __pycache__/
 *.py[cod]
+.venv/
+.local-validation/
