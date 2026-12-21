@@ -170,7 +170,7 @@ class ClassicAuditPolicyTests(unittest.TestCase):
         diag = mod.make_diag(report, tables, os_name, sysinfo)
         self.assertEqual(diag[-5:-1],
                          ['Успех и отказ', 'Успех', 'Отказ', 'Отключён'])
-        self.assertEqual(diag[-1], mod.UNKNOWN)
+        self.assertEqual(diag[-1], 'Нет')  # Security policy section is present; no access error.
         self.assertEqual(len(diag), len(mod.DIAG_COLUMNS))
 
     def test_audit_success_modes_include_one_and_three(self):
