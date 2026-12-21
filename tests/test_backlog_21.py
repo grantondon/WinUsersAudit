@@ -41,6 +41,20 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(mod.hardware_details(r)[1:3], (mod.UNKNOWN, 16))
 
 
+class CollectorHttpContractTests(unittest.TestCase):
+    def test_http_procedure_closes_object_and_records_com_errors(self):
+        source = (ROOT / 'WinUsersAudit_2_0.vbs').read_text(encoding='utf-16')
+        procedure = source.split('Sub HttpQuery(url)', 1)[1].split('End Sub', 1)[0]
+        self.assertIn('On Error Resume Next', procedure)
+        self.assertIn('FinishObject id', procedure)
+        for stage in ('HTTP_CREATE', 'HTTP_TIMEOUTS', 'HTTP_REDIRECTS',
+                      'HTTP_OPEN', 'HTTP_SEND', 'HTTP_STATUS'):
+            self.assertIn('"' + stage + '"', procedure)
+        failure = source.split('Sub RecordHttpFailure(', 1)[1].split('End Sub', 1)[0]
+        for field in ('ErrorStage', 'ErrorCode', 'ErrorDescription'):
+            self.assertIn('"' + field + '"', failure)
+
+
 class InternetTests(unittest.TestCase):
     def commands(self, code, status, content):
         return [{'line': f'ping.exe -n 1 -w 2000 {ip}', 'exit_code': code, 'status': status, 'text': content} for ip in ('1.1.1.1', '8.8.8.8', '9.9.9.9', '208.67.222.222', '77.88.8.8')]
@@ -62,7 +76,47 @@ class InternetTests(unittest.TestCase):
 
     def test_internet_join_and_missing(self):
         r = sample({'PING': [section(commands=[{'line':'ping.exe -n 1 1.1.1.1','text':'ping\r\n','status':'OK_DATA'}])], 'TRACERT': [section(commands=[{'line':'tracert.exe -d 1.1.1.1','text':'tracert\r\n','status':'OK_DATA'},{'line':'tracert.exe -d 8.8.8.8','text':'route','status':'OK_DATA'}])]})
-        self.assertEqual(mod.internet_rows(r), [['TEST-ARM','1.1.1.1','ping\r\n','tracert\r\n'],['TEST-ARM','8.8.8.8',mod.UNKNOWN,'route']])
+        self.assertEqual(mod.internet_rows(r), [['TEST-ARM','ping\r\n','tracert\r\n',mod.UNKNOWN],['TEST-ARM',mod.UNKNOWN,'route',mod.UNKNOWN]])
+
+    def test_http_results_five_rows_and_same_address_ping_tracert(self):
+        targets = ['1.1.1.1', '8.8.8.8', '9.9.9.9', '208.67.222.222', '77.88.8.8']
+        ping = [dict(line='ping.exe -n 1 ' + ip, text=f'PING {ip}\r\n') for ip in targets]
+        # Traceroute arrives in a different order; must still match each IP.
+        tracert = [dict(line='tracert.exe -d ' + ip, text=f'TRACERT {ip}\r\n') for ip in reversed(targets)]
+        http = [obj(Url=f'http://probe{i}.test/', Status=200+i) for i in range(5)]
+        r = sample({'PING':[section(commands=ping)], 'TRACERT':[section(commands=tracert)], 'HTTP':[section(objects=http)]})
+        rows = mod.internet_rows(r)
+        self.assertEqual(len(rows), 5)
+        for i, ip in enumerate(targets):
+            self.assertEqual(rows[i][0], 'TEST-ARM')
+            self.assertIn(f'PING {ip}', rows[i][1])
+            self.assertIn(f'TRACERT {ip}', rows[i][2])
+            self.assertEqual(rows[i][3], f'GET http://probe{i}.test/\nHTTP {200+i}')
+
+    def test_http_winhttp_error_with_stage_and_code(self):
+        r = sample({'HTTP': [section(objects=[obj(Url='http://fail.test/', ErrorStage='HTTP_SEND',
+                                              ErrorCode='-2147012894', ErrorDescription='Operation timed out')])]})
+        rows = mod.internet_rows(r)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1:3], [mod.UNKNOWN, mod.UNKNOWN])
+        self.assertIn('GET http://fail.test/', rows[0][3])
+        self.assertIn('HTTP_SEND', rows[0][3])
+        self.assertIn('-2147012894', rows[0][3])
+        self.assertIn('Operation timed out', rows[0][3])
+
+    def test_http_legacy_xp_incomplete_remains_unknown(self):
+        r = sample({'HTTP': [section(objects=[obj(Url='http://old.test/')])]})
+        self.assertEqual(mod.internet_rows(r)[0][3],
+                         'GET http://old.test/\nРезультат: Не определено')
+
+    def test_http_more_checks_than_ping_keeps_every_http(self):
+        r = sample({'PING': [section(commands=[{'line':'ping.exe 1.1.1.1', 'text':'first'}])],
+                    'HTTP': [section(objects=[obj(Url=f'http://u{i}.test/', Status=200) for i in range(5)])]})
+        rows = mod.internet_rows(r)
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0][1], 'first')
+        self.assertEqual(rows[4][1], mod.UNKNOWN)
+        self.assertIn('u4.test', rows[4][3])
 
     def test_http_diagnostic_unchanged(self):
         r = sample({'HTTP': [section(objects=[obj(Url='http://example.test/') for _ in range(5)])]})

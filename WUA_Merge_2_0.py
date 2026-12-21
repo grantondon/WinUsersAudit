@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# WUA_Merge 2.1.0 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
+# WUA_Merge 2.0.0 — обработка ZIP с WUA-RAW 1 (WinUsersAudit 2.x).
 # Требуется Python 3.9+ и openpyxl; на обследуемых АРМ Python не нужен.
 # Совместимость с WinUsersAudit 1.x НЕ реализована.
 from __future__ import annotations
@@ -523,7 +523,12 @@ def ping_status(report):
 
 
 def internet_rows(report):
-    """Join captured ping/tracert outputs by address; never run network commands."""
+    """Align Ping/Tracert by target IP and independent HTTP checks by order.
+
+    URL targets are intentionally NOT matched to the Ping/Tracert IPs.
+    Raw HTTP has no stdout equivalent: render the captured URL, HTTP status,
+    or the actual WinHTTP error (stage, code and description) if available.
+    """
     addresses = {}
     for kind, field in (("PING", "ping"), ("TRACERT", "tracert")):
         for section in report["sections"].get(kind, []):
@@ -537,8 +542,39 @@ def internet_rows(report):
                 except ValueError:
                     continue
                 addresses.setdefault(address, {})[field] = command.get("text") or UNKNOWN
-    return [[report["hostname"], address, result.get("ping", UNKNOWN), result.get("tracert", UNKNOWN)]
-            for address, result in addresses.items()]
+
+    http_checks = []
+    for section in report["sections"].get("HTTP", []):
+        for obj in section["objects"]:
+            props = obj["properties"]
+            url = props.get("Url") or obj.get("source_key") or UNKNOWN
+            status = props.get("Status")
+            stage = props.get("ErrorStage")
+            code = props.get("ErrorCode")
+            description = props.get("ErrorDescription")
+            if status is not None:
+                result = f"GET {url}\nHTTP {status}"
+            elif stage is not None or code is not None or description is not None:
+                error_details = [f"Этап: {stage or UNKNOWN}",
+                                 f"Код ошибки: {code if code is not None else UNKNOWN}",
+                                 f"Описание: {description if description is not None else UNKNOWN}"]
+                result = f"GET {url}\n" + "\n".join(error_details)
+            else:
+                # In 2.0.0/2.1.0 XP RAW, only Url was recorded before
+                # OBJECT_INCOMPLETE. Never manufacture an error reason.
+                result = f"GET {url}\nРезультат: {UNKNOWN}"
+            http_checks.append(result)
+
+    joined = list(addresses.values())
+    # Normal collection has five IP targets and five HTTP URLs.
+    # A missing one must not shift another HTTP check to a different IP:
+    # checks are placed strictly by sequence, not by URL/IP equality.
+    count = max(len(joined), len(http_checks))
+    return [[report["hostname"],
+             joined[i].get("ping", UNKNOWN) if i < len(joined) else UNKNOWN,
+             joined[i].get("tracert", UNKNOWN) if i < len(joined) else UNKNOWN,
+             http_checks[i] if i < len(http_checks) else UNKNOWN]
+            for i in range(count)]
 
 
 def make_diag(report,tables,os_name,sysinfo):
@@ -671,8 +707,8 @@ def main():
     sheets={}
     for kind,cols in SPECS.items(): sheets[kind]=new_sheet(wb,kind,["Папка",*cols,"Ошибки прав доступа"])
     sheets["diag"]=new_sheet(wb,"diag",["Папка",*DIAG_COLUMNS])
-    sheets["Internet"]=new_sheet(wb,"Internet",["Папка", "hostname", "Адрес проверки", "Ping", "Tracert"])
-    for letter in ("D", "E"):
+    sheets["Internet"]=new_sheet(wb,"Internet",["Папка", "hostname", "Ping", "Tracert", "HTTP"])
+    for letter in ("C", "D", "E"):
         sheets["Internet"].column_dimensions[letter].width = 65
     stats=Counter()
     messages=[]
@@ -708,10 +744,10 @@ def main():
             for internet_row in internet_rows(report):
                 sheets["Internet"].append([safe(rel), *(safe(v) for v in internet_row)])
                 row_number = sheets["Internet"].max_row
-                for column in (4, 5):
+                for column in (3, 4, 5):
                     sheets["Internet"].cell(row=row_number, column=column).alignment = Alignment(wrap_text=True, vertical="top")
                 stats["Internet"] += 1
-            sheets["diag"].append([safe(rel),*(v if isinstance(v, (int, float)) else safe(v) for v in make_diag(report,tables,os_name,sysinfo))])
+            sheets["diag"].append([safe(rel),*(safe(v) for v in make_diag(report,tables,os_name,sysinfo))])
             stats["diag"]+=1
             stats["ok"]+=1
             warn_count=sum(1 for series in report["sections"].values() for sec in series for ev in sec["events"] if ev["severity"]=="WARN")
